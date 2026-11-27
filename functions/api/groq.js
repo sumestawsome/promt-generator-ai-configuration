@@ -1,7 +1,68 @@
 /**
  * Cloudflare Pages Function: /api/groq
- * Mengamankan GROQ_API_KEY di sisi server Cloudflare Pages.
+ * Mengamankan GROQ_API_KEY di sisi server Cloudflare Pages dan otomatis memilih model aktif.
  */
+
+const MODEL_PRIORITIES = [
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3-32b',
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+]
+
+/**
+ * Otomatis mendeteksi model chat yang aktif dan tersedia pada akun Groq.
+ */
+async function resolveGroqChatModel(apiKey) {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${apiKey}`,
+      },
+    })
+
+    if (!res.ok) {
+      return 'llama-3.1-8b-instant'
+    }
+
+    const json = await res.json()
+    const allModels = Array.isArray(json.data) ? json.data : []
+
+    // Saring hanya model percakapan teks (buang whisper, guard, tts, orpheus, embed)
+    const chatModels = allModels
+      .map((m) => m.id)
+      .filter((id) => {
+        if (!id) return false
+        const lower = id.toLowerCase()
+        return (
+          !lower.includes('whisper') &&
+          !lower.includes('guard') &&
+          !lower.includes('tts') &&
+          !lower.includes('orpheus') &&
+          !lower.includes('embed')
+        )
+      })
+
+    if (chatModels.length === 0) {
+      return 'llama-3.1-8b-instant'
+    }
+
+    // Pilih berdasarkan urutan prioritas
+    for (const target of MODEL_PRIORITIES) {
+      if (chatModels.includes(target)) {
+        return target
+      }
+    }
+
+    // Jika tidak ada di daftar prioritas, ambil model chat pertama yang valid
+    return chatModels[0]
+  } catch {
+    return 'llama-3.1-8b-instant'
+  }
+}
 
 export async function onRequestOptions() {
   return new Response(null, {
@@ -107,6 +168,9 @@ export async function onRequestPost(context) {
   const dataMode = payload.dataMode === 'dynamic' ? 'dynamic' : 'static'
   const customProhibition = String(payload.customProhibition || '').slice(0, 500)
 
+  // Otomatis tentukan model chat aktif yang dapat diakses akun ini
+  const activeModel = await resolveGroqChatModel(apiKey)
+
   // 4. Aksi 1: recommend_guardrails
   if (action === 'recommend_guardrails') {
     const promptSystem = `Anda adalah konsultan AI Chatbot profesional.
@@ -132,7 +196,7 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'llama-3.3-70b-versatile',
+          model: activeModel,
           temperature: 0.3,
           response_format: { type: 'json_object' },
           messages: [
@@ -143,9 +207,10 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
       })
 
       if (!groqRes.ok) {
-        const errText = await groqRes.text()
+        const errJson = await groqRes.json().catch(() => ({}))
+        const errMsg = errJson.error?.message || (await groqRes.text().catch(() => 'Groq API request failed'))
         return new Response(
-          JSON.stringify({ error: `Groq API Error: ${errText}` }),
+          JSON.stringify({ error: errMsg, modelAttempted: activeModel }),
           { status: groqRes.status, headers: { 'Content-Type': 'application/json' } }
         )
       }
@@ -159,7 +224,6 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
         guardrails = parsed.rules
       }
 
-      // Pastikan ada fallback jika array kosong
       if (guardrails.length === 0) {
         guardrails = [
           'Tolak dengan sopan segala pertanyaan di luar topik produk, harga, dan layanan toko ini.',
@@ -169,7 +233,7 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
         ]
       }
 
-      return new Response(JSON.stringify({ guardrails }), {
+      return new Response(JSON.stringify({ guardrails, modelUsed: activeModel }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
@@ -177,7 +241,7 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
       return new Response(
         JSON.stringify({
           error: `Gagal memproses rekomendasi guardrails: ${err.message}`,
-          fallback: true,
+          modelAttempted: activeModel,
         }),
         { status: 500, headers: { 'Content-Type': 'application/json' } }
       )
@@ -209,7 +273,7 @@ Buatkan 4 sampai 6 rekomendasi guardrail spesifik untuk bisnis ini dalam format 
 
     const effectiveTone = toneInstructions[tone] || toneInstructions.friendly
 
-    const promptSystem = `Anda adalah System Prompt Engineer ahli untuk Large Language Model (Llama 3, Groq, OpenAI).
+    const promptSystem = `Anda adalah System Prompt Engineer ahli untuk Large Language Model (Llama, Groq, OpenAI).
 Tugas Anda adalah merakit System Prompt berbahasa Indonesia yang sangat profesional, kokoh terhadap manipulasi (jailbreak/prompt injection), terstruktur rapi, dan siap pakai untuk chatbot bisnis.
 Kriteria penulisan:
 - Gunakan struktur tajuk huruf kapital yang jelas (PERAN & IDENTITAS, TUGAS UTAMA, GAYA BAHASA, DATA REFERENSI RESMI, ATURAN & BATASAN KETAT, INSTRUKSI PENUTUP).
@@ -239,7 +303,7 @@ Susun System Prompt lengkap dan siap tempel sekarang.`
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          model: 'llama-3.3-70b-versatile',
+          model: activeModel,
           temperature: 0.2,
           messages: [
             { role: 'system', content: promptSystem },
@@ -249,9 +313,10 @@ Susun System Prompt lengkap dan siap tempel sekarang.`
       })
 
       if (!groqRes.ok) {
-        const errText = await groqRes.text()
+        const errJson = await groqRes.json().catch(() => ({}))
+        const errMsg = errJson.error?.message || (await groqRes.text().catch(() => 'Groq API request failed'))
         return new Response(
-          JSON.stringify({ error: `Groq API Error: ${errText}` }),
+          JSON.stringify({ error: errMsg, modelAttempted: activeModel }),
           { status: groqRes.status, headers: { 'Content-Type': 'application/json' } }
         )
       }
@@ -259,7 +324,7 @@ Susun System Prompt lengkap dan siap tempel sekarang.`
       const groqData = await groqRes.json()
       const systemPrompt = groqData.choices?.[0]?.message?.content || ''
 
-      return new Response(JSON.stringify({ systemPrompt }), {
+      return new Response(JSON.stringify({ systemPrompt, modelUsed: activeModel }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       })
@@ -267,6 +332,7 @@ Susun System Prompt lengkap dan siap tempel sekarang.`
       return new Response(
         JSON.stringify({
           error: `Gagal merakit prompt via Groq: ${err.message}`,
+          modelAttempted: activeModel,
         }),
         { status: 500, headers: { 'Content-Type': 'application/json' } }
       )
